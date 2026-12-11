@@ -1,1 +1,420 @@
+# Construit l'APK du telephone (application "Mesure cantine") et le publie dans l'onglet Releases.
+# L'application affiche la page https://cantine-calme.github.io/mesure/ (copie embarquee), pilote les ampoules WiZ sur le reseau local
+# (partage de connexion du telephone). Plus aucune liaison avec la tablette.
+name: Construire l'APK du telephone (v6)
 
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Creer le projet Android
+        run: |
+          set -e
+          mkdir -p telephone/app telephone/app/src/main telephone/app/src/main/java/fr/cantine/mesure telephone/app/src/main/assets
+          cat > telephone/settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MesureCantine"
+          include ':app'
+          EOF_FILE
+          cat > telephone/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF_FILE
+          cat > telephone/gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          cat > telephone/app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'fr.cantine.mesure'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'fr.cantine.mesure'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF_FILE
+          cat > telephone/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Micro : mesure du bruit en direct, rien n'est enregistre ni envoye.
+                   Reseau : uniquement pour parler aux ampoules WiZ du reseau local (partage de connexion du telephone). -->
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Mesure cantine"
+                  android:supportsRtl="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > telephone/app/src/main/java/fr/cantine/mesure/MainActivity.java <<'EOF_FILE'
+          package fr.cantine.mesure;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+
+
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.nio.charset.Charset;
+
+          /**
+           * Telephone : affiche la page "Mesure cantine" (copie embarquee, fonctionne sans reseau)
+           * et pilote les ampoules WiZ du reseau local. Seule une couleur est envoyee aux ampoules : jamais de son.
+           */
+          public class MainActivity extends Activity {
+              static final String PAGE = "https://cantine-calme.github.io/mesure/";
+              static final int REQ_MIC = 1;
+
+              private WebView web;
+              private FrameLayout root;
+              private View customView;
+              private WebChromeClient.CustomViewCallback customCb;
+              private PermissionRequest pendingMic;
+              private SharedPreferences prefs;
+              private WizLight wiz;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  prefs = getSharedPreferences("mesure", MODE_PRIVATE);
+                  wiz = new WizLight(prefs, 38899, 38899);
+                  root = new FrameLayout(this);
+                  web = new WebView(this);
+                  root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  setContentView(root);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(false);
+
+                  web.addJavascriptInterface(new WizBridge(), "AndroidWiz");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          String u = r.getUrl().toString();
+                          int q = u.indexOf('?'); if (q >= 0) u = u.substring(0, q);
+                          int h = u.indexOf('#'); if (h >= 0) u = u.substring(0, h);
+                          if (u.equals(PAGE) || u.equals(PAGE + "index.html")) {
+                              try {
+                                  return new WebResourceResponse("text/html", "UTF-8", new ByteArrayInputStream(readAsset("index.html")));
+                              } catch (IOException e) { /* reponse vide ci-dessous */ }
+                          }
+                          // Tout le reste est bloque : la page est entierement embarquee.
+                          return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest req) {
+                          runOnUiThread(new Runnable() { public void run() { handleMic(req); } });
+                      }
+                      @Override
+                      public void onShowCustomView(View view, CustomViewCallback cb) {
+                          if (customView != null) { cb.onCustomViewHidden(); return; }
+                          customView = view; customCb = cb;
+                          root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                      }
+                      @Override
+                      public void onHideCustomView() { hideCustom(); }
+                  });
+                  web.loadUrl(PAGE);
+                  immersive();
+              }
+
+              private void hideCustom() {
+                  if (customView == null) return;
+                  root.removeView(customView);
+                  customView = null;
+                  if (customCb != null) customCb.onCustomViewHidden();
+                  customCb = null;
+              }
+
+              private byte[] readAsset(String name) throws IOException {
+                  InputStream in = getAssets().open(name);
+                  try {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192]; int n;
+                      while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                      return bo.toByteArray();
+                  } finally { in.close(); }
+              }
+
+              private void immersive() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) immersive(); }
+
+              @Override
+              public void onBackPressed() {
+                  if (customView != null) { hideCustom(); return; }
+                  // Le retour est volontairement ignore : pour quitter, fermer l'application depuis la liste des applications recentes.
+              }
+
+              /* ---------- Micro ---------- */
+              private void handleMic(PermissionRequest req) {
+                  boolean wantsAudio = false;
+                  for (String r : req.getResources()) if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsAudio = true;
+                  if (!wantsAudio) { req.deny(); return; }
+                  if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      req.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+                  } else {
+                      pendingMic = req;
+                      requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQ_MIC);
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+                  boolean ok = res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED;
+                  if (code == REQ_MIC && pendingMic != null) {
+                      if (ok) pendingMic.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE }); else pendingMic.deny();
+                      pendingMic = null;
+                  }
+              }
+
+              /* ---------- Retour vers la page ---------- */
+              private void js(final String code) {
+                  runOnUiThread(new Runnable() { public void run() { web.evaluateJavascript(code, null); } });
+              }
+
+              private class WizBridge {
+                  @JavascriptInterface public void setColor(String name, int r, int g, int b, int dim) { wiz.set(name, r, g, b, dim); }
+                  @JavascriptInterface public void scan() {
+                      wiz.scan(new WizLight.ScanListener() { public void onDone(int n) { js("window.__wizScan&&window.__wizScan(" + n + ")"); } });
+                  }
+                  @JavascriptInterface public String status() { return wiz.status(); }
+                  @JavascriptInterface public void forget() { wiz.forget(); }
+              }
+
+              @Override
+              protected void onDestroy() { wiz.close(); super.onDestroy(); }
+          }
+          EOF_FILE
+          cat > telephone/app/src/main/java/fr/cantine/mesure/WizLight.java <<'EOF_FILE'
+          package fr.cantine.mesure;
+
+          import android.content.SharedPreferences;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.net.SocketException;
+          import java.net.SocketTimeoutException;
+          import java.nio.charset.Charset;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashMap;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ScheduledExecutorService;
+          import java.util.concurrent.TimeUnit;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /**
+           * Pilote des ampoules WiZ sur le reseau local (UDP, port 38899). Aucun compte, aucun nuage.
+           * Seules des couleurs sont envoyees : jamais de son.
+           */
+          class WizLight {
+              interface ScanListener { void onDone(int found); }
+
+              private static final Charset UTF8 = Charset.forName("UTF-8");
+              private static final Pattern MAC = Pattern.compile("\"mac\"\\s*:\\s*\"([0-9A-Fa-f]{12})\"");
+              private static final String GET = "{\"method\":\"getPilot\",\"params\":{}}";
+
+              private final SharedPreferences prefs;
+              private final int bulbPort, localPort;
+              private final Object lock = new Object();
+              private final Map<String, String> bulbs = new LinkedHashMap<String, String>(); // mac -> ip
+              private final ScheduledExecutorService ex = Executors.newSingleThreadScheduledExecutor();
+              private DatagramSocket sock;
+              private volatile String current = payload("idle", 0, 0, 0, 0);
+              private volatile int okCount;
+              private volatile long lastRescan = 0;
+
+              WizLight(SharedPreferences prefs, int bulbPort, int localPort) {
+                  this.prefs = prefs; this.bulbPort = bulbPort; this.localPort = localPort;
+                  String saved = prefs.getString("wiz", "");
+                  if (saved != null) for (String e : saved.split(";")) {
+                      int i = e.indexOf('=');
+                      if (i > 0) bulbs.put(e.substring(0, i), e.substring(i + 1));
+                  }
+                  okCount = bulbs.size(); // optimiste jusqu'au premier controle
+                  ex.scheduleWithFixedDelay(new Runnable() { public void run() { try { tick(); } catch (Throwable t) { } } }, 3, 6, TimeUnit.SECONDS);
+              }
+
+              /* ---------- API ---------- */
+              /** Couleur voulue (r, g, b de 0 a 255, luminosite de 10 a 100 %). "idle" = ampoules eteintes. */
+              void set(String name, int r, int g, int b, int dim) {
+                  String p = payload(name, r, g, b, dim);
+                  final boolean changed = !p.equals(current);
+                  current = p;
+                  ex.execute(new Runnable() { public void run() { sendState(changed ? 3 : 1); } });
+              }
+
+              void scan(final ScanListener l) {
+                  ex.execute(new Runnable() { public void run() {
+                      int n = 0;
+                      try { n = scanNow(); if (n > 0) sendState(3); } catch (Throwable t) { }
+                      l.onDone(n);
+                  } });
+              }
+
+              String status() {
+                  int k; synchronized (lock) { k = bulbs.size(); }
+                  return "{\"known\":" + k + ",\"ok\":" + Math.min(okCount, k) + "}";
+              }
+
+              void forget() {
+                  ex.execute(new Runnable() { public void run() {
+                      current = payload("idle", 0, 0, 0, 0); sendState(2);
+                      synchronized (lock) { bulbs.clear(); }
+                      prefs.edit().remove("wiz").apply();
+                      okCount = 0;
+                  } });
+              }
+
+              void close() {
+                  ex.shutdownNow();
+                  try { if (sock != null) sock.close(); } catch (Exception e) { }
+              }
+
+              /* ---------- Interne ---------- */
+              static String payload(String name, int r, int g, int b, int dim) {
+                  if (!("green".equals(name) || "orange".equals(name) || "red".equals(name)))
+                      return "{\"id\":1,\"method\":\"setPilot\",\"params\":{\"state\":false}}";
+                  r = Math.max(0, Math.min(255, r)); g = Math.max(0, Math.min(255, g)); b = Math.max(0, Math.min(255, b));
+                  dim = Math.max(10, Math.min(100, dim));
+                  return "{\"id\":1,\"method\":\"setPilot\",\"params\":{\"state\":true,\"r\":" + r + ",\"g\":" + g + ",\"b\":" + b + ",\"dimming\":" + dim + "}}";
+              }
+
+              private void tick() throws Exception {
+                  List<String> ips;
+                  synchronized (lock) { ips = new ArrayList<String>(bulbs.values()); }
+                  if (ips.isEmpty()) return;
+                  DatagramSocket s = socket();
+                  for (String ip : ips) send(s, ip, GET);
+                  Map<String, String> seen = receive(s, 700);
+                  boolean moved = false;
+                  synchronized (lock) {
+                      int ok = 0;
+                      for (Map.Entry<String, String> e : seen.entrySet()) {
+                          if (bulbs.containsKey(e.getKey())) {
+                              ok++;
+                              if (!e.getValue().equals(bulbs.get(e.getKey()))) { bulbs.put(e.getKey(), e.getValue()); moved = true; }
+                          }
+                      }
+                      okCount = ok;
+                  }
+                  if (moved) save();
+                  // Ampoule perdue (adresse changee, redemarrage) : nouvelle recherche discrete, au plus toutes les 20 s
+                  if (okCount < bulbs.size() && System.currentTimeMillis() - lastRescan > 20000) {
+                      scanNow();
+                      sendState(2);
+                  }
+              }
+
+              private int scanNow() throws Exception {
+                  lastRescan = System.currentTimeMillis();
+                  DatagramSocket s = socket();
+                  List<String> t = scanTargets();
+                  int n = 0;
+                  for (String ip : t) { send(s, ip, GET); if (++n % 20 == 0) Thread.sleep(3); }
+                  Map<String, String> found = receive(s, 3000);
+                  synchronized (lock) { bulbs.putAll(found); }
+                  if (!found.isEmpty()) save();
+                  int ok; synchronized (lock) { ok = 0; for (String mac : found.keySet()) if (bulbs
